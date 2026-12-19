@@ -16,10 +16,10 @@ Replace `<OWNER>` and `<REPO>` with your GitHub account and repository name:
 https://github.com/<OWNER>/<REPO>/releases/latest/download/app-debug.apk
 ```
 
-For `pekuadonorsteam/Donors-pekua-apk`:
+For `pekuadonorsteam/DX`:
 
 ```text
-https://github.com/pekuadonorsteam/Donors-pekua-apk/releases/latest/download/app-debug.apk
+https://github.com/pekuadonorsteam/DX/releases/latest/download/app-debug.apk
 ```
 
 > **Public vs Private Repo:** Make the repository **public** for direct one-tap downloads on any Android phone. On a **private** repo, sign in to GitHub on your phone browser first.
