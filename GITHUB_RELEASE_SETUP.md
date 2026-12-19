@@ -1,25 +1,21 @@
-# Automatic Debug APK Build & Permanent GitHub Release Setup
+# Automatic APK Build & Permanent GitHub Release Setup
 
-This project includes `.github/workflows/build-apk-release.yml`, a reusable GitHub Actions workflow that works with AI Studio Android apps without hardcoding app names, application IDs, or personal access tokens.
+This project includes `.github/workflows/build-apk-release.yml`, a reusable GitHub Actions workflow that compiles and publishes **both** `app-debug.apk` and the R8-optimized `app-release.apk` automatically using GitHub's built-in `GITHUB_TOKEN`.
 
-## How It Works
-1. Push/publish this project to GitHub (e.g., `https://github.com/pekuadonorsteam/Donorsapk`) via AI Studio's **GitHub** button.
-2. GitHub Actions automatically runs **Build Debug APK & Publish Release** on every push to `main`/`master` (or manually via **Actions → Build Debug APK & Publish Release → Run workflow**).
-3. It uses GitHub's built-in `GITHUB_TOKEN` (`permissions: contents: write`) — no personal access token is needed.
-4. It automatically generates a `debug.keystore` in CI if none exists (or restores `DEBUG_KEYSTORE_BASE64` from repository Secrets if you add one for consistent update signatures).
-5. It compiles `:app:assembleDebug`, verifies the APK with `apksigner`, uploads a workflow artifact, and publishes/updates the permanent **`latest`** GitHub Release.
+## Permanent Direct Download URLs (`pekuadonorsteam/DX`)
 
-## Permanent Direct APK Download URL
-Replace `<OWNER>` and `<REPO>` with your GitHub account and repository name:
+- **Release APK (R8 optimized, smallest):**
+  ```text
+  https://github.com/pekuadonorsteam/DX/releases/latest/download/app-release.apk
+  ```
+- **Debug APK:**
+  ```text
+  https://github.com/pekuadonorsteam/DX/releases/latest/download/app-debug.apk
+  ```
 
-```text
-https://github.com/<OWNER>/<REPO>/releases/latest/download/app-debug.apk
-```
-
-For `pekuadonorsteam/DX`:
-
-```text
-https://github.com/pekuadonorsteam/DX/releases/latest/download/app-debug.apk
-```
-
-> **Public vs Private Repo:** Make the repository **public** for direct one-tap downloads on any Android phone. On a **private** repo, sign in to GitHub on your phone browser first.
+## Release Signing (Production vs Testing)
+- If you do **not** add signing secrets, CI automatically creates a temporary test key (deleted right after the build) so `app-release.apk` is immediately installable for testing.
+- For **permanent production signing**, add these three Repository Secrets under **Settings → Secrets and variables → Actions**:
+  - `RELEASE_KEYSTORE_BASE64` — base64-encoded `.jks` upload keystore (key alias `upload`)
+  - `RELEASE_STORE_PASSWORD`
+  - `RELEASE_KEY_PASSWORD`

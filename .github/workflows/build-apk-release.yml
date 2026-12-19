@@ -1,4 +1,4 @@
-name: Build Debug APK & Publish Release
+name: Build APKs & Publish Release
 
 on:
   push:
@@ -16,9 +16,9 @@ concurrency:
 
 jobs:
   build-and-release:
-    name: Compile Debug APK & Release
+    name: Compile Debug & Release APKs
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -39,15 +39,12 @@ jobs:
           fi
           echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
-          echo "Using Android SDK at ${SDK_ROOT}"
           SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1 || true)"
           if [ -n "${SDKMANAGER}" ]; then
-            echo "Found sdkmanager: ${SDKMANAGER}"
             yes | "${SDKMANAGER}" --licenses > /dev/null 2>&1 || true
             "${SDKMANAGER}" "platform-tools" > /dev/null 2>&1 || true
             "${SDKMANAGER}" "platforms;android-37" "build-tools;37.0.0" 2>&1 || true
           else
-            echo "sdkmanager not found; relying on pre-installed SDK and Gradle auto-download."
             mkdir -p "${SDK_ROOT}/licenses"
             printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' > "${SDK_ROOT}/licenses/android-sdk-license"
           fi
@@ -64,7 +61,6 @@ jobs:
         run: |
           if [ -n "${DEBUG_KEYSTORE_BASE64}" ]; then
             echo "${DEBUG_KEYSTORE_BASE64}" | base64 --decode > debug.keystore
-            echo "Restored debug.keystore from repository secret."
           elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -noprompt \
               -keystore debug.keystore \
@@ -75,25 +71,77 @@ jobs:
               -keysize 2048 \
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
-            echo "Generated CI debug.keystore for debug signing."
           fi
 
-      - name: Build Debug APK with Gradle
-        run: ./gradlew :app:assembleDebug --no-daemon
+      - name: Prepare release signing configuration
+        id: rel_sign
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -n "${RELEASE_KEYSTORE_BASE64}" ] && [ -n "${RELEASE_STORE_PASSWORD}" ] && [ -n "${RELEASE_KEY_PASSWORD}" ]; then
+            echo "${RELEASE_KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/release-upload.jks"
+            echo "KEYSTORE_PATH=${RUNNER_TEMP}/release-upload.jks" >> "${GITHUB_ENV}"
+            echo "STORE_PASSWORD=${RELEASE_STORE_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "KEY_PASSWORD=${RELEASE_KEY_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "mode=production_secret" >> "${GITHUB_OUTPUT}"
+            echo "Configured release signing using repository secrets."
+          else
+            RAND_PW="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+            echo "::add-mask::${RAND_PW}"
+            keytool -genkeypair -noprompt \
+              -keystore "${RUNNER_TEMP}/ci-release-test.jks" \
+              -keyalg RSA \
+              -keysize 4096 \
+              -validity 365 \
+              -alias upload \
+              -storepass "${RAND_PW}" \
+              -keypass "${RAND_PW}" \
+              -dname "CN=CI Release Test,O=Pekua Blood Donor,C=BD"
+            echo "KEYSTORE_PATH=${RUNNER_TEMP}/ci-release-test.jks" >> "${GITHUB_ENV}"
+            echo "STORE_PASSWORD=${RAND_PW}" >> "${GITHUB_ENV}"
+            echo "KEY_PASSWORD=${RAND_PW}" >> "${GITHUB_ENV}"
+            echo "mode=temporary_ci_key" >> "${GITHUB_OUTPUT}"
+            echo "No release secrets configured; using temporary CI key for installable R8 test APK."
+          fi
 
-      - name: Locate, verify, and stage APK
+      - name: Build Debug & Release APKs with Gradle
+        run: ./gradlew :app:assembleDebug :app:assembleRelease --no-daemon
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release-upload.jks" "${RUNNER_TEMP}/ci-release-test.jks"
+
+      - name: Locate, verify, and stage APKs
         id: apk
         run: |
-          APK_FILE=$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)
-          if [ -z "${APK_FILE}" ] || [ ! -s "${APK_FILE}" ]; then
+          DEBUG_APK=$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)
+          RELEASE_APK=$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | head -n 1)
+          if [ -z "${DEBUG_APK}" ] || [ ! -s "${DEBUG_APK}" ]; then
             echo "ERROR: No valid debug APK was generated."
+            exit 1
+          fi
+          if [ -z "${RELEASE_APK}" ] || [ ! -s "${RELEASE_APK}" ]; then
+            echo "ERROR: No valid release APK was generated."
             exit 1
           fi
 
           mkdir -p dist
-          ASSET_NAME="app-debug.apk"
-          cp -f "${APK_FILE}" "dist/${ASSET_NAME}"
-          SIZE_BYTES=$(stat -c '%s' "dist/${ASSET_NAME}")
+          cp -f "${DEBUG_APK}" dist/app-debug.apk
+          cp -f "${RELEASE_APK}" dist/app-release.apk
+
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "${APKSIGNER}" ]; then
+            "${APKSIGNER}" verify dist/app-debug.apk
+            "${APKSIGNER}" verify dist/app-release.apk
+            echo "apksigner verification: PASSED for both APKs"
+          fi
+
+          DEBUG_SIZE=$(stat -c '%s' dist/app-debug.apk)
+          RELEASE_SIZE=$(stat -c '%s' dist/app-release.apk)
+          DEBUG_SHA=$(sha256sum dist/app-debug.apk | awk '{print $1}')
+          RELEASE_SHA=$(sha256sum dist/app-release.apk | awk '{print $1}')
 
           APP_ID="unknown"
           VERSION_NAME="1.0"
@@ -105,72 +153,71 @@ jobs:
             VERSION_CODE=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); e=d.get("elements",[{}])[0]; print(e.get("versionCode","1"))' "${META_FILE}")
           fi
 
-          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "${APKSIGNER}" ]; then
-            "${APKSIGNER}" verify "dist/${ASSET_NAME}"
-            echo "apksigner verification: PASSED"
-          fi
-
-          SHA256=$(sha256sum "dist/${ASSET_NAME}" | awk '{print $1}')
-          echo "asset_name=${ASSET_NAME}" >> "${GITHUB_OUTPUT}"
-          echo "size_bytes=${SIZE_BYTES}" >> "${GITHUB_OUTPUT}"
+          echo "debug_size=${DEBUG_SIZE}" >> "${GITHUB_OUTPUT}"
+          echo "release_size=${RELEASE_SIZE}" >> "${GITHUB_OUTPUT}"
+          echo "debug_sha=${DEBUG_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "release_sha=${RELEASE_SHA}" >> "${GITHUB_OUTPUT}"
           echo "app_id=${APP_ID}" >> "${GITHUB_OUTPUT}"
           echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
           echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
-          echo "sha256=${SHA256}" >> "${GITHUB_OUTPUT}"
 
-      - name: Upload APK workflow artifact
+      - name: Upload APK workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug-apk
-          path: dist/${{ steps.apk.outputs.asset_name }}
+          name: android-apks
+          path: |
+            dist/app-debug.apk
+            dist/app-release.apk
           retention-days: 90
 
       - name: Publish or update permanent latest GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: latest
-          ASSET_NAME: ${{ steps.apk.outputs.asset_name }}
+          SIGN_MODE: ${{ steps.rel_sign.outputs.mode }}
           APP_ID: ${{ steps.apk.outputs.app_id }}
           VERSION_NAME: ${{ steps.apk.outputs.version_name }}
           VERSION_CODE: ${{ steps.apk.outputs.version_code }}
-          SIZE_BYTES: ${{ steps.apk.outputs.size_bytes }}
-          SHA256: ${{ steps.apk.outputs.sha256 }}
+          DEBUG_SIZE: ${{ steps.apk.outputs.debug_size }}
+          RELEASE_SIZE: ${{ steps.apk.outputs.release_size }}
+          DEBUG_SHA: ${{ steps.apk.outputs.debug_sha }}
+          RELEASE_SHA: ${{ steps.apk.outputs.release_sha }}
         run: |
-          NOTES="Automated Android debug APK build from commit \`${GITHUB_SHA}\`.
+          if [ "${SIGN_MODE}" = "production_secret" ]; then
+            SIGN_NOTE="Production upload keystore (from GitHub Secrets)."
+          else
+            SIGN_NOTE="Temporary CI verification key (installable for testing; add RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, and RELEASE_KEY_PASSWORD secrets for permanent production signing)."
+          fi
+
+          cat <<EOF > "${RUNNER_TEMP}/release_notes.md"
+          Automated Android APK build from commit \`${GITHUB_SHA}\`.
 
           - **Application ID:** \`${APP_ID}\`
           - **Version:** \`${VERSION_NAME}\` (code \`${VERSION_CODE}\`)
-          - **File:** \`${ASSET_NAME}\` (\`${SIZE_BYTES}\` bytes)
-          - **SHA-256:** \`${SHA256}\`
+          - **Release signing:** ${SIGN_NOTE}
 
-          Direct download URL:
-          https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${ASSET_NAME}"
+          ### Direct Downloads (Permanent Links)
+          - **Release APK (R8 optimized, smallest):** https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-release.apk (\`${RELEASE_SIZE}\` bytes, SHA-256: \`${RELEASE_SHA}\`)
+          - **Debug APK:** https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-debug.apk (\`${DEBUG_SIZE}\` bytes, SHA-256: \`${DEBUG_SHA}\`)
+          EOF
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "dist/${ASSET_NAME}" --clobber
-            gh release edit "${TAG}" --latest --title "Latest Debug APK (${VERSION_NAME})" --notes "${NOTES}"
+            gh release upload "${TAG}" dist/app-debug.apk dist/app-release.apk --clobber
+            gh release edit "${TAG}" --latest --title "Latest APKs (${VERSION_NAME})" --notes-file "${RUNNER_TEMP}/release_notes.md"
           else
-            gh release create "${TAG}" "dist/${ASSET_NAME}" \
+            gh release create "${TAG}" dist/app-debug.apk dist/app-release.apk \
               --latest \
               --target "${GITHUB_SHA}" \
-              --title "Latest Debug APK (${VERSION_NAME})" \
-              --notes "${NOTES}"
+              --title "Latest APKs (${VERSION_NAME})" \
+              --notes-file "${RUNNER_TEMP}/release_notes.md"
           fi
 
-      - name: Write permanent download URL to job summary
+      - name: Write permanent download URLs to job summary
         run: |
-          URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${{ steps.apk.outputs.asset_name }}"
           {
-            echo "## APK Build & Release Ready"
+            echo "## APKs Build & Release Ready"
             echo ""
-            echo "**Permanent direct APK download URL:**"
-            echo "${URL}"
-            echo ""
-            echo "- **Application ID:** \`${{ steps.apk.outputs.app_id }}\`"
-            echo "- **Version:** \`${{ steps.apk.outputs.version_name }}\` (code \`${{ steps.apk.outputs.version_code }}\`)"
-            echo "- **Size:** \`${{ steps.apk.outputs.size_bytes }}\` bytes"
-            echo "- **SHA-256:** \`${{ steps.apk.outputs.sha256 }}\`"
-            echo ""
-            echo "> If this repository is **private**, sign in to GitHub in your mobile browser before opening the download link. Make the repository **public** for direct unauthenticated downloads."
+            echo "- **Release APK (R8 optimized):** https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-release.apk (\`${{ steps.apk.outputs.release_size }}\` bytes)"
+            echo "- **Debug APK:** https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-debug.apk (\`${{ steps.apk.outputs.debug_size }}\` bytes)"
+            echo "- **Release signing mode:** \`${{ steps.rel_sign.outputs.mode }}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
