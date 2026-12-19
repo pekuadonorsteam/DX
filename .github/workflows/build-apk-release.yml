@@ -1,0 +1,160 @@
+name: Build Debug APK & Publish Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Compile Debug APK & Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x ./gradlew
+
+      - name: Ensure debug keystore exists
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${DEBUG_KEYSTORE_BASE64}" ]; then
+            echo "${DEBUG_KEYSTORE_BASE64}" | base64 --decode > debug.keystore
+            echo "Restored debug.keystore from repository secret."
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -noprompt \
+              -keystore debug.keystore \
+              -storepass android \
+              -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated CI debug.keystore for debug signing."
+          fi
+
+      - name: Build Debug APK with Gradle
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Locate, verify, and stage APK
+        id: apk
+        run: |
+          APK_FILE=$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)
+          if [ -z "${APK_FILE}" ] || [ ! -s "${APK_FILE}" ]; then
+            echo "ERROR: No valid debug APK was generated."
+            exit 1
+          fi
+
+          mkdir -p dist
+          ASSET_NAME="app-debug.apk"
+          cp -f "${APK_FILE}" "dist/${ASSET_NAME}"
+          SIZE_BYTES=$(stat -c '%s' "dist/${ASSET_NAME}")
+
+          APP_ID="unknown"
+          VERSION_NAME="1.0"
+          VERSION_CODE="1"
+          META_FILE="app/build/outputs/apk/debug/output-metadata.json"
+          if [ -f "${META_FILE}" ]; then
+            APP_ID=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("applicationId","unknown"))' "${META_FILE}")
+            VERSION_NAME=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); e=d.get("elements",[{}])[0]; print(e.get("versionName","1.0"))' "${META_FILE}")
+            VERSION_CODE=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); e=d.get("elements",[{}])[0]; print(e.get("versionCode","1"))' "${META_FILE}")
+          fi
+
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "${APKSIGNER}" ]; then
+            "${APKSIGNER}" verify "dist/${ASSET_NAME}"
+            echo "apksigner verification: PASSED"
+          fi
+
+          SHA256=$(sha256sum "dist/${ASSET_NAME}" | awk '{print $1}')
+          echo "asset_name=${ASSET_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "size_bytes=${SIZE_BYTES}" >> "${GITHUB_OUTPUT}"
+          echo "app_id=${APP_ID}" >> "${GITHUB_OUTPUT}"
+          echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
+          echo "sha256=${SHA256}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: dist/${{ steps.apk.outputs.asset_name }}
+          retention-days: 90
+
+      - name: Publish or update permanent latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: latest
+          ASSET_NAME: ${{ steps.apk.outputs.asset_name }}
+          APP_ID: ${{ steps.apk.outputs.app_id }}
+          VERSION_NAME: ${{ steps.apk.outputs.version_name }}
+          VERSION_CODE: ${{ steps.apk.outputs.version_code }}
+          SIZE_BYTES: ${{ steps.apk.outputs.size_bytes }}
+          SHA256: ${{ steps.apk.outputs.sha256 }}
+        run: |
+          NOTES="Automated Android debug APK build from commit \`${GITHUB_SHA}\`.
+
+          - **Application ID:** \`${APP_ID}\`
+          - **Version:** \`${VERSION_NAME}\` (code \`${VERSION_CODE}\`)
+          - **File:** \`${ASSET_NAME}\` (\`${SIZE_BYTES}\` bytes)
+          - **SHA-256:** \`${SHA256}\`
+
+          Direct download URL:
+          https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${ASSET_NAME}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "dist/${ASSET_NAME}" --clobber
+            gh release edit "${TAG}" --latest --title "Latest Debug APK (${VERSION_NAME})" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" "dist/${ASSET_NAME}" \
+              --latest \
+              --target "${GITHUB_SHA}" \
+              --title "Latest Debug APK (${VERSION_NAME})" \
+              --notes "${NOTES}"
+          fi
+
+      - name: Write permanent download URL to job summary
+        run: |
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${{ steps.apk.outputs.asset_name }}"
+          {
+            echo "## APK Build & Release Ready"
+            echo ""
+            echo "**Permanent direct APK download URL:**"
+            echo "${URL}"
+            echo ""
+            echo "- **Application ID:** \`${{ steps.apk.outputs.app_id }}\`"
+            echo "- **Version:** \`${{ steps.apk.outputs.version_name }}\` (code \`${{ steps.apk.outputs.version_code }}\`)"
+            echo "- **Size:** \`${{ steps.apk.outputs.size_bytes }}\` bytes"
+            echo "- **SHA-256:** \`${{ steps.apk.outputs.sha256 }}\`"
+            echo ""
+            echo "> If this repository is **private**, sign in to GitHub in your mobile browser before opening the download link. Make the repository **public** for direct unauthenticated downloads."
+          } >> "${GITHUB_STEP_SUMMARY}"

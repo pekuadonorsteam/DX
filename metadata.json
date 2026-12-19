@@ -1,0 +1,6 @@
+{
+  "name": "পেকুয়া ব্লাড ডোনার",
+  "description": "পেকুয়া উপজেলার স্বেচ্ছাসেবী রক্তদাতা নির্দেশিকা ও জরুরি নোটিশ অ্যাপ।",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
